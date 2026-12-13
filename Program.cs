@@ -1,9 +1,11 @@
 using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using LibUsbDotNet;
 using LibUsbDotNet.LibUsb;
 using LibUsbDotNet.Main;
@@ -13,7 +15,7 @@ namespace CanonShutterReader;
 class Program
 {
     private const int CanonVendorId = 0x04A9;
-    private const byte StillImageClass = 0x06;
+    private const ClassCode StillImageClass = (ClassCode)0x06;
 
     // Standard PTP Opcodes
     private const ushort PtpOpenSession = 0x1002;
@@ -36,6 +38,7 @@ class Program
     private const uint PropLegacyShutterCount = 0xD1AC;
     private const uint PropEosShutterCounter = 0xD167;
     private const uint MpuAddrShutterActuations = 0x1001;
+    private const uint MpuAddrMirrorActuations = 0x100B;
     private const uint MpuAddrTotalCounter = 0x1015;
 
     private static uint _transactionId = 0;
@@ -47,31 +50,20 @@ class Program
 
         if (camera == null)
         {
-            Console.WriteLine("No Canon camera detected over USB.");
+            Console.WriteLine("No Canon camera detected over USB. Ensure Wi-Fi is off and a data cable is connected.");
             return;
         }
 
         Console.WriteLine($"Found Canon USB Device (PID: 0x{camera.ProductId:X4})");
 
-        camera.Open();
+        if (!OpenAndClaimWithLockRecovery(camera, out int ptpInterfaceNumber, out UsbEndpointWriter? writer, out UsbEndpointReader? reader)
+            || writer == null || reader == null)
+        {
+            return;
+        }
+
         try
         {
-            var config = camera.Configs[0];
-            var ptpInterface = config.Interfaces.FirstOrDefault(i => i.Class == StillImageClass);
-            if (ptpInterface == null)
-            {
-                Console.WriteLine("PTP Still Image interface not found. Ensure camera is not in mass storage mode.");
-                return;
-            }
-
-            camera.ClaimInterface(ptpInterface.Number);
-
-            var bulkOut = ptpInterface.Endpoints.First(e => (e.EndpointAddress & 0x80) == 0 && e.Attributes == 2);
-            var bulkIn = ptpInterface.Endpoints.First(e => (e.EndpointAddress & 0x80) != 0 && e.Attributes == 2);
-
-            var writer = camera.OpenEndpointWriter((WriteEndpointID)bulkOut.EndpointAddress);
-            var reader = camera.OpenEndpointReader((ReadEndpointID)bulkIn.EndpointAddress);
-
             // 1. Open PTP Session
             SendCommand(writer, PtpOpenSession, new uint[] { 1 });
             ReadResponse(reader);
@@ -107,7 +99,7 @@ class Program
             SendCommand(writer, PtpCloseSession, Array.Empty<uint>());
             ReadResponse(reader);
 
-            camera.ReleaseInterface(ptpInterface.Number);
+            camera.ReleaseInterface(ptpInterfaceNumber);
         }
         finally
         {
@@ -115,9 +107,140 @@ class Program
         }
     }
 
+    private static bool OpenAndClaimWithLockRecovery(
+        IUsbDevice camera,
+        out int interfaceNumber,
+        out UsbEndpointWriter? writer,
+        out UsbEndpointReader? reader)
+    {
+        interfaceNumber = -1;
+        writer = null;
+        reader = null;
+
+        const int maxAttempts = 3;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                if (!camera.IsOpen)
+                    camera.Open();
+
+                // Automatically detach Linux kernel drivers when claiming the interface
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && camera is UsbDevice libUsbDev)
+                {
+                    try { libUsbDev.SetAutoDetachKernelDriver(true); } catch { /* Ignore if unsupported */ }
+                }
+
+                var config = camera.Configs[0];
+				var ptpInterface = config.Interfaces.FirstOrDefault(i => i.Class == (ClassCode)StillImageClass);
+                if (ptpInterface == null)
+                {
+                    Console.WriteLine("PTP Still Image interface not found. Ensure camera is not in mass storage mode.");
+                    camera.Close();
+                    return false;
+                }
+
+                interfaceNumber = ptpInterface.Number;
+                camera.ClaimInterface(interfaceNumber);
+
+                var bulkOut = ptpInterface.Endpoints.First(e => (e.EndpointAddress & 0x80) == 0 && e.Attributes == 2);
+                var bulkIn = ptpInterface.Endpoints.First(e => (e.EndpointAddress & 0x80) != 0 && e.Attributes == 2);
+
+                writer = camera.OpenEndpointWriter((WriteEndpointID)bulkOut.EndpointAddress);
+                reader = camera.OpenEndpointReader((ReadEndpointID)bulkIn.EndpointAddress);
+                return true;
+            }
+            catch (UsbException ex) when (ex.ErrorCode == Error.Busy || ex.ErrorCode == Error.Access || ex.ErrorCode == Error.Io)
+            {
+                if (camera.IsOpen)
+                    camera.Close();
+
+                if (attempt == maxAttempts)
+                {
+                    PrintLockRemediationInstructions(ex);
+                    return false;
+                }
+
+                Console.WriteLine($"USB interface is locked ({ex.ErrorCode}). Attempting to release OS camera daemons (attempt {attempt}/{maxAttempts})...");
+                ReleaseOsCameraLocks();
+                Thread.Sleep(750 * attempt);
+            }
+            catch (Exception ex)
+            {
+                if (camera.IsOpen)
+                    camera.Close();
+
+                Console.WriteLine($"Unexpected USB error: {ex.Message}");
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ReleaseOsCameraLocks()
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+        {
+            RunSilentProcess("killall", "-9 ptpcamerad");
+            RunSilentProcess("killall", "-9 PTPCamera");
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            RunSilentProcess("gio", "mount -s gphoto2");
+            RunSilentProcess("killall", "-9 gvfs-gphoto2-volume-monitor");
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            foreach (var proc in Process.GetProcessesByName("EOSUtility"))
+            {
+                try { proc.Kill(); } catch { }
+            }
+        }
+    }
+
+    private static void RunSilentProcess(string fileName, string arguments)
+    {
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = arguments,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            proc?.WaitForExit(1000);
+        }
+        catch
+        {
+            // Ignore if daemon or utility is not running or not installed
+        }
+    }
+
+    private static void PrintLockRemediationInstructions(UsbException ex)
+    {
+        Console.WriteLine($"\nFailed to claim USB interface after retries ({ex.ErrorCode}: {ex.Message}).");
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+        {
+            Console.WriteLine("macOS Fix: Quit Photos/Image Capture, or run 'sudo killall -9 ptpcamerad' and retry immediately.");
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            Console.WriteLine("Linux Fix: Run with sudo or add a udev rule for Canon (idVendor=\"04a9\", MODE=\"0666\"), and ensure gvfs-gphoto2 is stopped.");
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            Console.WriteLine("Windows Fix: Close Canon EOS Utility / Lightroom. If Error.Access persists, use Zadig to bind the 'WinUSB' driver to the Canon EOS R interface.");
+        }
+    }
+
     private static bool TryReadMpuCounters(UsbEndpointWriter writer, UsbEndpointReader reader)
     {
-        // Initiate EventProc handler registration
         SendCommand(writer, CanonInitiateEventProc, Array.Empty<uint>());
         var (initCode, _) = ReadResponse(reader);
 
@@ -126,8 +249,8 @@ class Program
 
         try
         {
-            // Read 4 bytes from MPU address 0x1001 (Primary Shutter Actuations)
             byte[]? shutterData = ExecuteMonRead(writer, reader, MpuAddrShutterActuations, 4);
+            byte[]? mirrorData = ExecuteMonRead(writer, reader, MpuAddrMirrorActuations, 4);
             byte[]? totalData = ExecuteMonRead(writer, reader, MpuAddrTotalCounter, 4);
 
             if (shutterData != null && shutterData.Length >= 4)
@@ -135,18 +258,25 @@ class Program
                 uint shutterCount = BinaryPrimitives.ReadUInt32LittleEndian(shutterData);
                 Console.WriteLine($"MPU Shutter Actuations (0x1001): {shutterCount:N0}");
 
+                if (mirrorData != null && mirrorData.Length >= 4)
+                {
+                    uint mirrorCount = BinaryPrimitives.ReadUInt32LittleEndian(mirrorData);
+                    Console.WriteLine($"MPU Mirror Actuations  (0x100B): {mirrorCount:N0}");
+                }
+
                 if (totalData != null && totalData.Length >= 4)
                 {
                     uint totalCount = BinaryPrimitives.ReadUInt32LittleEndian(totalData);
                     Console.WriteLine($"MPU Total Counter      (0x1015): {totalCount:N0}");
                 }
+
                 return true;
             }
+
             return false;
         }
         finally
         {
-            // Always close the EventProc subsystem cleanly
             SendCommand(writer, CanonTerminateEventProc, Array.Empty<uint>());
             ReadResponse(reader);
         }
@@ -154,29 +284,23 @@ class Program
 
     private static byte[]? ExecuteMonRead(UsbEndpointWriter writer, UsbEndpointReader reader, uint address, uint length)
     {
-        // Build EventProc Data-OUT payload:
-        // [CommandName\0] [uint32 argc = 3] [Arg0: type=2, val=2] [Arg1: type=2, val=address] [Arg2: type=2, val=length]
         using var ms = new MemoryStream();
         using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
 
         bw.Write(Encoding.ASCII.GetBytes("MonReadAndGetData\0"));
         bw.Write((uint)3); // argc = 3
 
-        // Argument 0: command sub-mode (type tag 2 = integer, value = 2)
         bw.Write((uint)2);
         bw.Write((uint)2);
 
-        // Argument 1: MPU memory address
         bw.Write((uint)2);
         bw.Write(address);
 
-        // Argument 2: byte length to read
         bw.Write((uint)2);
         bw.Write(length);
 
         byte[] payload = ms.ToArray();
 
-        // Opcode 0x9052: Param1 = 0 (sync), Param2 = 1 (return data buffer expected)
         uint txId = SendCommand(writer, CanonExecuteEventProc, new uint[] { 0, 1 });
         SendDataPhase(writer, CanonExecuteEventProc, txId, payload);
 
@@ -184,7 +308,6 @@ class Program
         if (execCode != PtpResponseOk)
             return null;
 
-        // Opcode 0x9053: Fetch the buffer populated by MonReadAndGetData
         SendCommand(writer, CanonGetEventProcReturnData, Array.Empty<uint>());
         var (getCode, returnData) = ReadResponse(reader);
 
@@ -228,6 +351,7 @@ class Program
                 offset += (int)recordLen;
             }
         }
+
         return null;
     }
 
